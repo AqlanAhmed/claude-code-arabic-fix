@@ -12,6 +12,13 @@
   unicode-bidi: isolate;
 }
 
+/* An English line inside an Arabic block would otherwise inherit the right
+   alignment of its parent; a matching rule beats inheritance. */
+.caf-ltr {
+  text-align: start;
+  unicode-bidi: isolate;
+}
+
 /* Elements whose text is predominantly Arabic/Hebrew: force the direction
    against higher-specificity app rules. Editors are excluded — they resolve
    direction per line while typing. */

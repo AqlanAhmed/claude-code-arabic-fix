@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.0
+
+A test suite dedicated to mixed Arabic/English content (27 more tests in real Chrome, 109 in total) and the three issues it uncovered:
+
+- **Fixed:** a mostly-English line that opened with an Arabic word flipped to the right. The direction was decided by the dominant language but written as `dir="auto"`, which the browser resolves from the first strong character instead. English lines are now marked explicitly, so the dominant language decides both ways.
+- **Fixed:** an English line inside an Arabic block (a bullet in an Arabic list, a cell in an Arabic table) inherited the right alignment of its parent and drifted to the wrong side.
+- **Fixed:** an Arabic item in a list pushed its bullet outside the list box, which overflowed the panel by a pixel and could clip the marker. The list now turns around with its items, so the indent is reserved on the correct side.
+
 ## 1.2.5
 
 - **Fixed:** an Arabic user message dragged its neighbours to the right — tool cards next to it were indented in a staircase and lost their full width. The bubble was moving itself by changing its parent's alignment, which in a column layout moves every sibling. It now pushes itself over with its own margin and leaves the rest of the conversation alone.

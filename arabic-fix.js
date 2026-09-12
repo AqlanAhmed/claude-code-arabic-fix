@@ -46,9 +46,14 @@
     if (dir === "rtl") {
       el.setAttribute("dir", "rtl");
       el.classList.add("caf-rtl");
+      el.classList.remove("caf-ltr");
     } else {
-      el.setAttribute("dir", "auto");
+      // Explicit, not "auto": the browser would resolve "auto" from the first
+      // strong character, so a mostly-English line opening with an Arabic
+      // label would flip. The dominant language decides both ways.
+      el.setAttribute("dir", "ltr");
       el.classList.remove("caf-rtl");
+      el.classList.add("caf-ltr");
     }
   }
 
@@ -111,18 +116,26 @@
   // the direction; the cells keep resolving their own text.
   function alignTable(el) {
     var tag = el.tagName;
-    if (tag !== "TD" && tag !== "TH") return;
-    var table = el.closest("table");
-    if (!table || table.classList.contains("caf-rtl")) return;
-    if (table.hasAttribute("dir") && !seen.has(table)) return;
+    var container = null;
+    if (tag === "TD" || tag === "TH") {
+      container = el.closest("table");
+    } else if (tag === "LI") {
+      // A list reserves the marker's room on one side. An RTL item inside an
+      // untouched list puts its bullet outside the box, where it overflows
+      // the panel and can be clipped — the list has to turn around with it.
+      var parent = el.parentElement;
+      if (parent && /^(UL|OL)$/.test(parent.tagName || "")) container = parent;
+    }
+    if (!container || container.classList.contains("caf-rtl")) return;
+    if (container.hasAttribute("dir") && !seen.has(container)) return;
     try {
-      if (table.querySelector(TABLE_BLOCKERS)) return;
+      if (container.querySelector(TABLE_BLOCKERS)) return;
     } catch (e) {
       return;
     }
-    if (directionOf(table.textContent || "") !== "rtl") return;
-    mark(table, "rtl");
-    seen.set(table, { sig: "table", dir: "rtl" });
+    if (directionOf(container.textContent || "") !== "rtl") return;
+    mark(container, "rtl");
+    seen.set(container, { sig: "container", dir: "rtl" });
   }
 
   // Text in this app lands in plain divs and spans as often as in <p>, so we

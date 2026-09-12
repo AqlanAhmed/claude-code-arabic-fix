@@ -1,7 +1,7 @@
 {
   "name": "claude-code-arabic-fix-dev",
   "private": true,
-  "version": "1.2.5",
+  "version": "1.3.0",
   "description": "Development harness and tests for the Claude Code Arabic Fix VS Code extension",
   "scripts": {
     "test": "node --test test/*.test.js",

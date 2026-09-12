@@ -38,7 +38,7 @@ function panel(html) {
   };
 }
 
-test("Arabic and Hebrew paragraphs become RTL, English stays automatic", () => {
+test("Arabic and Hebrew paragraphs become RTL, English is marked explicitly", () => {
   const p = panel(`
     <p id="ar">${AR}</p>
     <p id="he">${HE}</p>
@@ -47,7 +47,7 @@ test("Arabic and Hebrew paragraphs become RTL, English stays automatic", () => {
   assert.strictEqual(p.dir("ar"), "rtl");
   assert.ok(p.isRtl("ar"));
   assert.strictEqual(p.dir("he"), "rtl");
-  assert.strictEqual(p.dir("en"), "auto");
+  assert.strictEqual(p.dir("en"), "ltr", "explicit, so a leading Arabic word cannot flip it");
   assert.ok(!p.isRtl("en"));
   p.close();
 });
@@ -60,7 +60,7 @@ test("direction follows the dominant script, not the first word", () => {
   `);
   assert.strictEqual(p.dir("mixed1"), "rtl", "Arabic-dominant line starting in English");
   assert.strictEqual(p.dir("mixed2"), "rtl", "Arabic line quoting English terms");
-  assert.strictEqual(p.dir("mixed3"), "auto", "English-dominant line stays LTR");
+  assert.strictEqual(p.dir("mixed3"), "ltr", "English-dominant line stays LTR");
   p.close();
 });
 
@@ -91,10 +91,10 @@ test("lists, quotes and table cells follow their own text", () => {
     <table><tr><td id="td-ar">القيمة المطلوبة</td><td id="td-en">expected value</td></tr></table>
   `);
   assert.strictEqual(p.dir("li-ar"), "rtl");
-  assert.strictEqual(p.dir("li-en"), "auto");
+  assert.strictEqual(p.dir("li-en"), "ltr");
   assert.strictEqual(p.dir("quote"), "rtl");
   assert.strictEqual(p.dir("td-ar"), "rtl");
-  assert.strictEqual(p.dir("td-en"), "auto");
+  assert.strictEqual(p.dir("td-en"), "ltr");
   p.close();
 });
 
@@ -146,7 +146,7 @@ test("streamed text is re-evaluated as it grows", async () => {
 
   stream.textContent = "Now the whole line is plain English text only";
   await p.settle();
-  assert.strictEqual(stream.getAttribute("dir"), "auto");
+  assert.strictEqual(stream.getAttribute("dir"), "ltr");
   assert.ok(!stream.classList.contains("caf-rtl"), "the RTL class must be dropped again");
   p.close();
 });
@@ -154,7 +154,7 @@ test("streamed text is re-evaluated as it grows", async () => {
 test("a replacement of the same length is not mistaken for unchanged text", async () => {
   const p = panel(`<p id="swap">abcde</p>`);
   const swap = p.$("swap");
-  assert.strictEqual(swap.getAttribute("dir"), "auto");
+  assert.strictEqual(swap.getAttribute("dir"), "ltr");
 
   swap.textContent = "مرحبا"; // same character count as "abcde"
   await p.settle();
@@ -203,7 +203,7 @@ test("a large burst of nodes is handled without losing direction", async () => {
   await p.settle();
 
   assert.strictEqual(p.dir("burst-0"), "rtl");
-  assert.strictEqual(p.dir("burst-599"), "auto");
+  assert.strictEqual(p.dir("burst-599"), "ltr");
   assert.strictEqual(p.dir("burst-298"), "rtl");
   p.close();
 });
@@ -314,7 +314,7 @@ test("an English tool row is not disturbed by an Arabic message next to it", () 
       <div id="row" style="display:flex"><span>Bash</span><span>Clone the repo</span></div>
     </div>
   `);
-  assert.strictEqual(p.$("row").getAttribute("dir"), "auto", "an English row must not become RTL");
+  assert.strictEqual(p.$("row").getAttribute("dir"), "ltr", "an English row must not become RTL");
   assert.strictEqual(p.dir("say"), "rtl");
   p.close();
 });
