@@ -1,0 +1,80 @@
+# Publishes the extension to the VS Code Marketplace when a GitHub release is
+# published. No Personal Access Token: vsce trades a GitHub OIDC token for a
+# short-lived Marketplace token (Trusted Publishing). The Marketplace policy is
+# bound to this repo, this file and the `marketplace` environment, and that
+# environment needs Ahmed's approval before the publish job runs.
+name: Publish
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  test:
+    # Windows: the browser tests measure where Arabic text lands on screen, and
+    # their expectations were taken with Windows fonts and Chrome.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Tag matches extension version
+        shell: bash
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          v=$(node -p "require('./extension/package.json').version")
+          [ "$TAG" = "v$v" ] || { echo "release tag $TAG != extension version v$v"; exit 1; }
+      - name: Tests (browser tests must run, not skip)
+        shell: bash
+        env:
+          CHROME_PATH: C:/Program Files/Google/Chrome/Application/chrome.exe
+        run: |
+          test -f "$CHROME_PATH" || { echo "Chrome not found on runner"; exit 1; }
+          npm test 2>&1 | tee test.log
+          # Only the "excerpt matches installed Claude Code" test may skip here.
+          skipped=$(grep -E '^ℹ skipped' test.log | awk '{print $3}')
+          [ "${skipped:-0}" -le 1 ] || { echo "too many skipped tests: $skipped"; exit 1; }
+
+  publish:
+    needs: test
+    runs-on: windows-latest
+    environment: marketplace
+    permissions:
+      contents: write   # attach the .vsix to the release
+      id-token: write   # OIDC token for Marketplace Trusted Publishing
+    defaults:
+      run:
+        shell: bash
+        working-directory: extension
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - name: Package
+        run: |
+          v=$(node -p "require('./package.json').version")
+          echo "VSIX=claude-code-arabic-fix-$v.vsix" >> "$GITHUB_ENV"
+          npx --yes @vscode/vsce@4.1.1 package --out "claude-code-arabic-fix-$v.vsix"
+      - name: Publish to Marketplace (OIDC, no PAT)
+        run: npx --yes @vscode/vsce@4.1.1 publish --oidc --packagePath "$VSIX"
+      - name: Attach .vsix to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$TAG" "$VSIX" --clobber --repo "$GITHUB_REPOSITORY"
