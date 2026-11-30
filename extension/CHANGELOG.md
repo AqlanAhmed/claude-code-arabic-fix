@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.4.0
+
+Rebuilt against Claude Code 2.1.332, whose chat panel changed a lot since 1.3.0. A new test suite renders the panel with its real 2.1.332 stylesheet rules and the DOM its components produce, plus 27 fixtures taken from a long real Arabic session (anonymized), and measures every run of text in Chrome: 157 tests in total, 108 of them in a real browser. 27 of the new tests fail on 1.3.0.
+
+- **Fixed:** an Arabic line that opened with English came out scrambled ("**Claude Code** يدعم…", "- **R2:** يصير…", table cells and thinking blocks too). Claude Code 2.1 now gives paragraphs, list items, headings, quotes and cells `unicode-bidi: plaintext`, which lets the first letter pick the direction and silently overrode ours. The dominant language decides again, both ways.
+- **Fixed:** your own message was scrambled when it opened with English ("PostHog مستقبلية…", "code execution مع MCP…"). The app wraps it in `<span dir="auto">`, which resolves from the first letter; that span now gets the dominant-language direction too.
+- **Fixed:** in views without sticky turn headers, an Arabic message bubble stayed on the left: it is now an inline-block inside its turn's own boxes, which the patch now aligns (they hold that one message only). In the main chat the prompt is a full-width header and its Arabic text sits on the right.
+- **Fixed:** in the composer, the visible text and the caret drifted apart (up to a few hundred pixels) as soon as a message mixed Arabic and English. Claude Code 2.1 paints the text in a mirror laid over a transparent field; the patch gave the two different directions. Both are now left to per-line resolution, so Arabic lines sit on the right, English lines on the left, and the caret stays on the text.
+- **Fixed:** tool-call rows with an Arabic description were mirrored (the tool name jumped to the end). Rows that are controls (`<summary>`, buttons, Focus-view rows) keep their layout and height; only their text pieces get a reading order. The app's own lists (sessions, menus, todo list, grouped tool calls) are never turned either.
+- **Fixed:** list items holding a nested list, loose lists (blank line between items), lists holding a code block and quotes holding a list kept their bullets, numbers and quote bar on the left. Lists and quotes now take the direction of their own words, explicitly both ways, so an English sub-list inside an Arabic item keeps its bullets on the left.
+- **Fixed:** inline code and file paths no longer count towards a paragraph's language, so "المسار الكامل: `C:\…\quote.pdf`" stays Arabic.
+- **Fixed:** `install.ps1` (manual install) corrupted non-ASCII characters of the Claude Code bundle under Windows PowerShell 5.1 and added a byte-order mark. It now reads and writes UTF-8 explicitly, repairs a bundle an older run damaged (from its `.bak`), and `-Remove` restores the files byte for byte.
+- **New:** `npm run check:app` tells, after a Claude Code update, whether the panel the tests mirror still matches the installed version.
+- **Known limitation:** an ISO date right after Arabic words is painted "26-11-2026" (read right to left it is 2026, 11, 26). That is the Unicode bidi algorithm; changing it would mean inserting marks into the text itself. A message whose lines mix languages takes one direction from its dominant language.
+
 ## 1.3.0
 
 A test suite dedicated to mixed Arabic/English content (27 more tests in real Chrome, 109 in total) and the three issues it uncovered:

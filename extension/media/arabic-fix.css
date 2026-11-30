@@ -6,37 +6,49 @@
 }
 /*CAF-VARS*/
 
-/* Every element we touched aligns to its own resolved direction. */
-[dir="auto"] {
-  text-align: start;
-  unicode-bidi: isolate;
-}
-
 /* An English line inside an Arabic block would otherwise inherit the right
-   alignment of its parent; a matching rule beats inheritance. */
+   alignment of its parent; a matching rule beats inheritance.
+   unicode-bidi is forced on both classes: Claude Code 2.1 gives paragraphs,
+   list items, headings, quotes and cells `unicode-bidi: plaintext`, which
+   lets the first letter pick the direction and ignores ours, so an Arabic
+   sentence opening with a bold English name would come out scrambled. */
 .caf-ltr {
   text-align: start;
-  unicode-bidi: isolate;
+  unicode-bidi: isolate !important;
 }
 
 /* Elements whose text is predominantly Arabic/Hebrew: force the direction
-   against higher-specificity app rules. Editors are excluded — they resolve
-   direction per line while typing. */
-.caf-rtl:not(textarea):not([contenteditable="true"]) {
+   against higher-specificity app rules. */
+.caf-rtl {
   direction: rtl;
+  unicode-bidi: isolate !important;
   text-align: right !important;
   font-family: var(--caf-font);
   line-height: var(--caf-line-height);
 }
 
-/* User message bubbles sit in a flex line pinned to the left. The bubble
-   moves itself with an auto margin and aligns itself in a column layout —
-   never by changing the parent, which would move its siblings too. */
+/* A label inside a control row (a tool name, a Focus row) keeps the row's
+   own line height, so an Arabic row is not taller than its neighbours. */
+.caf-rtl:is(span, label, a, strong, em, b, i, small) {
+  line-height: inherit;
+}
+
+/* User message bubbles. The bubble moves itself with an auto margin when it
+   is a flex item or a block, and aligns itself in a column layout; never by
+   changing the row, which would move its siblings too. */
 .caf-rtl-bubble {
   text-align: right;
   direction: rtl;
   margin-left: auto !important;
   margin-right: 0 !important;
+  align-self: flex-end;
+}
+/* Claude Code 2.1: the bubble sits in its turn's own boxes, which hold this
+   one message only; their alignment is what moves a shrink-wrapped bubble.
+   In the main chat (sticky turn headers) the bubble is full width and only
+   its text moves right. */
+.caf-rtl-bubble-host {
+  text-align: right !important;
   align-self: flex-end;
 }
 
@@ -53,13 +65,9 @@ blockquote.caf-rtl {
   border-inline-start: 2px solid currentColor !important;
   opacity: 0.9;
 }
-li.caf-rtl {
-  text-align: right !important;
-}
-
-/* Tables: headers and cells follow their own text, borders stay put. */
-td.caf-rtl, th.caf-rtl {
-  text-align: right !important;
+/* A task-list checkbox keeps its gap on the text side. */
+li.caf-rtl > input[type="checkbox"] {
+  margin: 2px 2px 2px 4px !important;
 }
 
 /* A table only takes the width of its content, and a block box does not
@@ -78,10 +86,6 @@ pre[dir], code[dir], .monaco-editor {
   unicode-bidi: isolate !important;
   text-align: left !important;
 }
-/* Inline code inside an Arabic sentence must not drag the punctuation. */
-.caf-rtl code {
-  unicode-bidi: isolate;
-}
 
 /* Links, file paths and inline latin runs keep their own direction so the
    surrounding Arabic punctuation lands on the correct side. */
@@ -91,10 +95,13 @@ pre[dir], code[dir], .monaco-editor {
   unicode-bidi: isolate;
 }
 
-/* Composer: every line resolves its own direction as you type. */
-textarea[dir="auto"],
-[contenteditable="true"][dir="auto"] {
-  unicode-bidi: plaintext;
-  text-align: start;
+/* Composer: every line resolves its own direction as you type. The visible
+   text of the Claude Code 2.1 composer is an aria-hidden mirror laid over the
+   field, and it must follow exactly the same rule or the caret drifts. */
+textarea,
+[contenteditable]:not([contenteditable="false"]),
+[contenteditable]:not([contenteditable="false"]) ~ [aria-hidden="true"] {
+  unicode-bidi: plaintext !important;
+  text-align: start !important;
 }
 /*CLAUDE-ARABIC-FIX-END*/

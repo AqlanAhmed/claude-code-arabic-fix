@@ -10,10 +10,30 @@
   var RTL_G = /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFC]/g;
   var LTR_G = /[A-Za-z\u00C0-\u024F]/g;
 
-  // Anything code-like keeps its own direction and is never touched.
-  var SKIP = "pre,code,kbd,samp,.monaco-editor,svg";
   var EDITABLE = 'textarea,[contenteditable]:not([contenteditable="false"])';
-  var BUBBLE = '[class*="userMessageContainer"],[class*="userMessage"]';
+  // Anything code-like keeps its own direction and is never touched. The
+  // composer is skipped too: Claude Code resolves it per line itself
+  // (unicode-bidi: plaintext) and paints the visible text in an aria-hidden
+  // mirror laid over a transparent field. The two must keep identical bidi,
+  // or the caret drifts away from the text.
+  var SKIP =
+    "pre,code,kbd,samp,.monaco-editor,svg," +
+    EDITABLE +
+    ',[contenteditable]:not([contenteditable="false"]) ~ [aria-hidden="true"]';
+  // The bubble itself, then the per-message box that holds it.
+  var BUBBLE =
+    '[class*="userMessage"]:not([class*="userMessageContainer"]):not([class*="Attachments"])';
+  var BUBBLE_HOST = '[class*="userMessageContainer"]';
+  // Disclosure rows and buttons (tool-call rows, thinking toggles, Focus
+  // rows): their text pieces get a reading order, the row is never turned.
+  var CONTROL = 'summary,button,[role="button"],[role="tab"],[role="option"],[role="menuitem"]';
+  // Markdown flow boxes. They may hold nested lists, paragraphs and code
+  // blocks and still carry a direction: everything inside them is text flow,
+  // and code keeps LTR on its own.
+  var FLOW = /^(LI|BLOCKQUOTE|DD|DT)$/;
+  // Interactive content that turns a list or a quote into app layout.
+  var CONTROLS_INSIDE =
+    'form,input:not([type="checkbox"]),textarea,select,canvas,iframe,video,button,[contenteditable]:not([contenteditable="false"])';
   var INLINE_TAGS = /^(SPAN|A|EM|STRONG|B|I|U|S|SMALL|SUB|SUP|MARK|CITE|Q|ABBR|TIME|LABEL|CODE|KBD|SAMP|VAR|FONT|BDI|BDO|BR|IMG|SVG)$/;
   var FLEXISH = /^(inline-)?(flex|grid)$/;
   // Elements that carry layout rather than text flow. `direction` is an
@@ -27,6 +47,8 @@
   // el -> { len, dir }: lets us skip untouched nodes during streaming and
   // tells us which elements are ours (so app-set dir attributes are respected).
   var seen = new WeakMap();
+  // Lists and quotes already settled during the current pass.
+  var settled = new Set();
   var MAX_QUEUE = 400;
 
   function directionOf(text) {
@@ -38,8 +60,33 @@
     return rtl >= ltr * CFG.rtlBias ? "rtl" : "ltr";
   }
 
-  function isEditable(el) {
-    return el.matches && el.matches(EDITABLE);
+  // The text that decides an element's direction. Code never votes: a long
+  // path or command quoted in an Arabic sentence is LTR on its own and must
+  // not outvote the sentence around it. A list item or a quote is decided by
+  // its own words, not by a sub-list or table nested in it (those only count
+  // when the box has no words of its own).
+  var NO_VOTE = /^(PRE|CODE|KBD|SAMP)$/;
+  var NESTED = /^(UL|OL|BLOCKQUOTE|TABLE)$/;
+  function textFor(el) {
+    var walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, null);
+    var own = "";
+    var nested = "";
+    var node;
+    while ((node = walker.nextNode()) && own.length < CFG.maxScan) {
+      var inCode = false;
+      var inNested = false;
+      for (var p = node.parentElement; p && p !== el; p = p.parentElement) {
+        if (NO_VOTE.test(p.tagName)) {
+          inCode = true;
+          break;
+        }
+        if (NESTED.test(p.tagName)) inNested = true;
+      }
+      if (inCode) continue;
+      if (!inNested) own += node.nodeValue;
+      else if (nested.length < CFG.maxScan) nested += node.nodeValue;
+    }
+    return directionOf(own) ? own : nested;
   }
 
   function mark(el, dir) {
@@ -61,7 +108,7 @@
     if (!el || el.nodeType !== 1) return;
     if (el.closest(SKIP)) return;
     // Never fight a direction the app set itself.
-    if (el.hasAttribute("dir") && !seen.has(el)) return;
+    if (appDir(el)) return;
 
     var text = el.textContent || "";
     // Cheap change signature: a same-length swap ("abcde" -> Arabic of equal
@@ -71,28 +118,23 @@
     var prev = seen.get(el);
     if (prev && prev.sig === sig) return;
 
-    // The composer resolves direction per line while typing — plain dir="auto"
-    // plus plaintext bidi, never a forced RTL block.
-    if (isEditable(el)) {
-      if (!prev) el.setAttribute("dir", "auto");
-      seen.set(el, { sig: sig, dir: "auto" });
-      return;
-    }
-
-    var dir = directionOf(text);
+    var dir = directionOf(textFor(el));
     if (!dir) {
       seen.set(el, { sig: sig, dir: "" });
       return;
     }
     // A box that wraps layout is left alone; the text blocks inside it are
     // marked on their own, so the panel's structure never gets mirrored.
-    if (dir === "rtl" && !isTextOnly(el)) {
+    var flowBox = FLOW.test(el.tagName || "") && isFlowBox(el);
+    if (dir === "rtl" && (flowBox ? holdsControls(el) : !isTextOnly(el))) {
       seen.set(el, { sig: sig, dir: "" });
       alignBubble(el);
       return;
     }
     if (!prev || prev.dir !== dir) mark(el, dir);
     seen.set(el, { sig: sig, dir: dir });
+    adoptAutoDir(el);
+    alignFlow(el);
 
     if (dir === "rtl") {
       alignBubble(el);
@@ -100,14 +142,104 @@
     }
   }
 
+  // dir="auto" is not a decision the app made: it means "the first strong
+  // letter wins", the very rule that scrambles an Arabic line opening with
+  // an English product name. Only an explicit ltr/rtl is respected.
+  function appDir(el) {
+    var d = el.getAttribute("dir");
+    return d !== null && d.toLowerCase() !== "auto" && !seen.has(el);
+  }
+
+  // The app wraps plain text in <span dir="auto"> (user messages). That
+  // isolate would re-resolve the sentence from its first letter inside our
+  // block, so it gets the dominant-script answer for its own text instead.
+  function adoptAutoDir(el) {
+    var autos;
+    try {
+      autos = el.querySelectorAll('[dir="auto" i]');
+    } catch (e) {
+      return;
+    }
+    for (var i = 0; i < autos.length; i++) {
+      var a = autos[i];
+      if (a.matches(EDITABLE + ",input,select,option")) continue;
+      var d = directionOf(textFor(a));
+      if (!d) continue;
+      a.setAttribute("dir", d);
+      seen.set(a, { sig: "auto", dir: d });
+    }
+  }
+
+  // True when the box holds something interactive. The copy button Claude
+  // Code places beside every code block does not count.
+  function holdsControls(el) {
+    var found;
+    try {
+      found = el.querySelectorAll(CONTROLS_INSIDE);
+    } catch (e) {
+      return true;
+    }
+    for (var i = 0; i < found.length; i++) {
+      var c = found[i];
+      var host = c.parentElement;
+      if (c.tagName === "BUTTON" && host && host.querySelector(":scope > pre")) continue;
+      return true;
+    }
+    return false;
+  }
+
+  // A paragraph inside a list item or a quote (loose lists, quoted steps),
+  // and a list nested in another: the enclosing items, lists and quotes take
+  // the direction of their own text, explicitly both ways, so an English
+  // sub-list inside an Arabic item keeps its bullets on the left.
+  function alignFlow(el) {
+    var node = el.parentElement;
+    for (var hops = 0; node && hops < 8; hops++) {
+      var tag = node.tagName || "";
+      if (!(FLOW.test(tag) || tag === "UL" || tag === "OL")) return;
+      // Settled earlier in this pass (the other items of the same list):
+      // its ancestors were settled with it.
+      if (settled.has(node)) return;
+      settled.add(node);
+      if (appDir(node) || !isFlowBox(node) || holdsControls(node)) return;
+      var d = directionOf(textFor(node));
+      var prev = seen.get(node);
+      if (d && (!prev || prev.dir !== d)) {
+        mark(node, d);
+        seen.set(node, { sig: "flow", dir: d });
+      }
+      node = node.parentElement;
+    }
+  }
+
+  // Markdown lists and quotes, as opposed to the app's own lists (session
+  // list, @ and / menus, todo list, grouped tool calls): those carry a role
+  // or lay their rows out with flex, and turning them would mirror UI.
+  function isFlowBox(node) {
+    if (node.hasAttribute("role") || node.matches(CONTROL)) return false;
+    var display = displayOf(node);
+    // Not laid out yet (or no layout engine): judge by the tag alone.
+    if (!display) return true;
+    return display === (node.tagName === "LI" ? "list-item" : "block");
+  }
+
   // User messages are inline-block bubbles pinned left by their flex parent —
   // direction alone cannot move them. The bubble pushes itself over with an
   // auto margin: touching the parent's alignment instead would drag every
   // sibling (tool cards, code blocks) along with it.
+  //
+  // Since 2.1 the bubble sits inside its turn's own boxes (the message box
+  // and the bubble container), which hold this one message and nothing else;
+  // a shrink-wrapped bubble is moved by their alignment, so no other turn
+  // moves with it. In the main chat the prompt is a full-width sticky header
+  // and only its text moves.
   function alignBubble(el) {
-    var bubble = el.closest(BUBBLE);
+    var bubble = el.closest(BUBBLE) || el.closest(BUBBLE_HOST);
     if (!bubble || bubble.classList.contains("caf-rtl-bubble")) return;
     bubble.classList.add("caf-rtl-bubble");
+    for (var host = bubble.parentElement; host && host.matches(BUBBLE_HOST); host = host.parentElement) {
+      host.classList.add("caf-rtl-bubble-host");
+    }
   }
 
   // A table is only as wide as its content and a block box ignores
@@ -117,23 +249,16 @@
   function alignTable(el) {
     var tag = el.tagName;
     var container = null;
-    if (tag === "TD" || tag === "TH") {
-      container = el.closest("table");
-    } else if (tag === "LI") {
-      // A list reserves the marker's room on one side. An RTL item inside an
-      // untouched list puts its bullet outside the box, where it overflows
-      // the panel and can be clipped — the list has to turn around with it.
-      var parent = el.parentElement;
-      if (parent && /^(UL|OL)$/.test(parent.tagName || "")) container = parent;
-    }
+    // (Lists are turned by alignFlow.)
+    if (tag === "TD" || tag === "TH") container = el.closest("table");
     if (!container || container.classList.contains("caf-rtl")) return;
-    if (container.hasAttribute("dir") && !seen.has(container)) return;
+    if (appDir(container)) return;
     try {
       if (container.querySelector(TABLE_BLOCKERS)) return;
     } catch (e) {
       return;
     }
-    if (directionOf(container.textContent || "") !== "rtl") return;
+    if (directionOf(textFor(container)) !== "rtl") return;
     mark(container, "rtl");
     seen.set(container, { sig: "container", dir: "rtl" });
   }
@@ -200,6 +325,10 @@
   }
 
   function blockAncestor(el) {
+    // Inside a control row each text piece keeps to itself: climbing would
+    // give the whole row (tool name plus an Arabic description) one direction
+    // and swap its parts around.
+    if (el.closest(CONTROL)) return el.matches(CONTROL) && el.children.length ? null : el;
     var hops = 0;
     while (el && el !== document.body && hops < 6) {
       if (!isInline(el)) break;
@@ -226,6 +355,16 @@
     return el;
   }
 
+  // A plain <textarea> composer: its live value is invisible to the
+  // observer, so the browser follows it with dir="auto"; plaintext bidi in
+  // the stylesheet then orders and aligns every line on its own. A
+  // contenteditable composer gets no attribute at all (see SKIP).
+  function markTextarea(field) {
+    if (field.tagName !== "TEXTAREA" || field.hasAttribute("dir")) return;
+    field.setAttribute("dir", "auto");
+    seen.set(field, { sig: "composer", dir: "auto" });
+  }
+
   function applyFromText(node) {
     if (!node || !node.parentElement) return;
     if (!(node.nodeValue || "").trim()) return;
@@ -247,10 +386,9 @@
         apply(el);
       }
     }
-    // Empty containers that will stream text later still need the composer rule.
-    var editables = root.querySelectorAll ? root.querySelectorAll(EDITABLE) : [];
-    for (var i = 0; i < editables.length; i++) apply(editables[i]);
-    if (root.matches && root.matches(EDITABLE)) apply(root);
+    var fields = root.querySelectorAll ? root.querySelectorAll("textarea") : [];
+    for (var i = 0; i < fields.length; i++) markTextarea(fields[i]);
+    markTextarea(root);
   }
 
   var queue = [];
@@ -260,6 +398,7 @@
     pending = false;
     var batch = queue;
     queue = [];
+    settled = new Set();
     try {
       // A very large batch (chat switch, history load) is cheaper to handle as
       // one pass over the container than as hundreds of individual updates.

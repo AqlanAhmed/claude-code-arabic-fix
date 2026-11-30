@@ -377,3 +377,37 @@ test("diagnostics survive an unreadable folder", async () => {
     h.dispose();
   }
 });
+
+// Claude Code 2.1 loads webview/index.js as an ES module
+// (<script type="module">) and auto-updates into a new
+// anthropic.claude-code-<version>-<platform> folder while VS Code runs.
+test("a Claude Code update that lands mid-session is patched as an ES module, and removal restores it", () => {
+  withEnv({ versions: ["2.1.235"] }, (h) => {
+    ext.activate(h.context);
+
+    const moduleJs = 'import "./math.js";\nexport const panel = "—";\n';
+    const fresh = h.webviewOf("2.1.332");
+    fs.mkdirSync(fresh, { recursive: true });
+    fs.writeFileSync(path.join(fresh, "index.js"), moduleJs);
+    fs.writeFileSync(path.join(fresh, "index.css"), h.originalCss);
+
+    h.fireExtensionsChange();
+
+    const patched = h.read(h.js("2.1.332"));
+    assert.ok(patched.startsWith(moduleJs), "the app bundle stays first and byte-identical");
+    assert.strictEqual((patched.match(/CLAUDE-ARABIC-FIX-BEGIN/g) || []).length, 1);
+    assert.ok(h.read(h.css("2.1.332")).includes("CLAUDE-ARABIC-FIX-BEGIN"));
+
+    // The patched bundle must still parse as a module (strict mode, imports).
+    const copy = path.join(h.root, "check.mjs");
+    fs.writeFileSync(copy, patched);
+    const { spawnSync } = require("child_process");
+    const res = spawnSync(process.execPath, ["--check", copy], { encoding: "utf8" });
+    assert.strictEqual(res.status, 0, res.stderr);
+
+    h.set("enabled", false);
+    h.fireConfigChange();
+    assert.strictEqual(h.read(h.js("2.1.332")), moduleJs, "removal restores the module byte for byte");
+    assert.strictEqual(h.read(h.js("2.1.235")), h.originalJs);
+  });
+});
