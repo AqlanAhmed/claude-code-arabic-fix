@@ -65,8 +65,8 @@
   // not outvote the sentence around it. A list item or a quote is decided by
   // its own words, not by a sub-list or table nested in it (those only count
   // when the box has no words of its own).
-  var NO_VOTE = "pre,code,kbd,samp";
-  var NESTED = "ul,ol,blockquote,table";
+  var NO_VOTE = /^(PRE|CODE|KBD|SAMP)$/;
+  var NESTED = /^(UL|OL|BLOCKQUOTE|TABLE)$/;
   function textFor(el) {
     var walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, null);
     var own = "";
@@ -76,11 +76,11 @@
       var inCode = false;
       var inNested = false;
       for (var p = node.parentElement; p && p !== el; p = p.parentElement) {
-        if (p.matches(NO_VOTE)) {
+        if (NO_VOTE.test(p.tagName)) {
           inCode = true;
           break;
         }
-        if (p.matches(NESTED)) inNested = true;
+        if (NESTED.test(p.tagName)) inNested = true;
       }
       if (inCode) continue;
       if (!inNested) own += node.nodeValue;
