@@ -19,6 +19,12 @@ if (-not $exts) {
 
 $blockRe = '(?s)\r?\n?/\*CLAUDE-ARABIC-FIX-BEGIN\*/.*?/\*CLAUDE-ARABIC-FIX-END\*/\r?\n?'
 
+# Read and write UTF-8 explicitly, without a BOM. Windows PowerShell 5.1
+# reads BOM-less files in the ANSI code page by default, which turns every
+# non-ASCII character of the Claude Code bundle (dashes, the task-list check
+# mark) into mojibake once the file is written back.
+$utf8 = New-Object System.Text.UTF8Encoding($false)
+
 foreach ($ext in $exts) {
     Write-Host "Target extension: $($ext.Name)" -ForegroundColor Cyan
 
@@ -37,17 +43,22 @@ foreach ($ext in $exts) {
         $bak = "$($t.file).bak"
         if (-not (Test-Path $bak)) { Copy-Item $t.file $bak }
 
-        $content = Get-Content $t.file -Raw
+        $content = [System.IO.File]::ReadAllText($t.file, $utf8)
         # Strip any previously installed fix block (idempotent re-install)
         $content = [regex]::Replace($content, $blockRe, "")
+        # A bundle damaged by an older version of this script (byte-order
+        # mark, mojibake) no longer matches its pristine backup: start from
+        # the backup instead.
+        $pristine = [System.IO.File]::ReadAllText($bak, $utf8)
+        if (-not [string]::Equals($content, $pristine, [System.StringComparison]::Ordinal)) { $content = $pristine }
 
         if ($Remove) {
-            Set-Content -Path $t.file -Value $content -Encoding UTF8 -NoNewline
+            [System.IO.File]::WriteAllText($t.file, $content, $utf8)
             Write-Host "  Removed fix from: $(Split-Path $t.file -Leaf)" -ForegroundColor Yellow
         }
         else {
-            $patch = Get-Content $t.patch -Raw
-            Set-Content -Path $t.file -Value ($content + "`n" + $patch) -Encoding UTF8 -NoNewline
+            $patch = [System.IO.File]::ReadAllText($t.patch, $utf8)
+            [System.IO.File]::WriteAllText($t.file, ($content + "`n" + $patch), $utf8)
             Write-Host "  Patched: $(Split-Path $t.file -Leaf)" -ForegroundColor Green
         }
     }

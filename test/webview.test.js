@@ -106,7 +106,11 @@ test("the composer resolves direction per line instead of flipping the box", () 
   `);
   assert.strictEqual(p.dir("composer"), "auto");
   assert.ok(!p.isRtl("composer"), "a forced RTL box would misplace English lines");
-  assert.strictEqual(p.dir("editable"), "auto");
+  // v1.4.0: a contenteditable composer gets no dir="auto" any more. Claude
+  // Code 2.1 paints its text in a separate mirror element, and a direction
+  // on the field alone made the two disagree (app.test.js). Plaintext bidi
+  // in the stylesheet resolves and aligns each line instead.
+  assert.strictEqual(p.dir("editable"), null);
   assert.ok(!p.isRtl("editable"));
   assert.strictEqual(p.dir("readonly"), "rtl", "non-editable text is normal content");
   p.close();
@@ -235,6 +239,8 @@ test("the payload carries its markers and no literal RTL characters", () => {
     !/[֐-ࣿיִ-﷿ﹰ-ﻼ]/.test(SCRIPT),
     "detection must use unicode escapes, not literal glyphs"
   );
+  const css = fs.readFileSync(path.join(__dirname, "..", "extension", "media", "arabic-fix.css"), "utf8");
+  assert.ok(!/[֐-ࣿיִ-﷿ﹰ-ﻼ]/.test(css), "the stylesheet must stay free of RTL glyphs too");
 });
 
 test("streaming does not rescan the whole panel on every frame", async () => {

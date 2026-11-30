@@ -91,10 +91,14 @@ async function render(html, options = {}) {
   await page.setViewport({ width: 900, height: 900 });
 
   const css = options.vars ? CSS.replace("/*CAF-VARS*/", options.vars) : CSS;
+  // `panelCss` / `wrap` let a harness swap the generic panel for a faithful
+  // copy of a specific Claude Code release (see helpers/app.js).
+  const panelCss = options.panelCss || PANEL_CSS;
+  const body = options.wrap ? options.wrap(html) : `<div class="msgs" id="chat">${html}</div>`;
   await page.setContent(
     `<!doctype html><html><head><meta charset="utf-8">
-     <style>${PANEL_CSS}</style><style>${css}</style></head>
-     <body><div class="msgs" id="chat">${html}</div></body></html>`,
+     <style>${panelCss}</style><style>${css}</style></head>
+     <body>${body}</body></html>`,
     { waitUntil: "load" }
   );
   if (!options.skipPatch) {
