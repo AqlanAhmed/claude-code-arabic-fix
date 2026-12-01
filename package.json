@@ -12,6 +12,7 @@
     "check:app": "node test/helpers/check-app.js"
   },
   "devDependencies": {
+    "@vscode/vsce": "4.1.1",
     "jsdom": "^24.0.0",
     "marked": "^15.0.12",
     "puppeteer-core": "^25.8.0"

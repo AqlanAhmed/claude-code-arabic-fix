@@ -5,18 +5,23 @@ security-scan.json, and keep one GitHub issue per finding in sync.
 Python standard library only (runs on the stock ubuntu runner). Same file in every repo
 that has a security-scan workflow; change it in all of them together.
 
-Inputs (raw tool output, produced by the workflow):
+Two subcommands, run in two separate jobs so no dependency code ever runs next to the issue token:
+  scan    raw tool output -> security-scan.raw.json (no network, no token; job has contents: read)
+  issues  report -> security-scan.json, and with --sync the GitHub issues (job has issues: write,
+          installs nothing, runs `python3 -I`). --sync is passed on the default branch only.
+
+Inputs of `scan` (raw tool output, produced by the workflow):
   --osv FILE                      osv-scanner `scan source -r --format json`
   --npm-audit DIR=FILE            `npm audit --package-lock-only --json` run in DIR
   --pip-audit LOCKFILE=FILE       `pip-audit --format json` for the uv.lock at LOCKFILE
   --exit TOOL=CODE                the tool's exit status (0 and 1 are fine: 1 = findings)
-Output: security-scan.json (schema_version 1; the schema is documented
-in the header of .github/workflows/security-scan.yml and in AGENTS.md) and, unless --no-issues,
-GitHub issues through the `gh` CLI (GH_TOKEN = GITHUB_TOKEN with issues: write).
+Output: security-scan.json, schema_version 1 (araa-panel docs/security-scan-schema.md and
+docs/security-scan.schema.json).
 
-Exit status: 0 when every tool ran (findings do not fail the job), 1 when a tool failed
-or produced unreadable output (status "partial": issues are created/updated but never
-closed, so a broken scan cannot mask a vulnerability).
+Exit status of `issues`: 0 when every tool ran and every issue action worked (findings alone do not
+fail the job), 1 otherwise. A "partial" scan still creates and updates issues but never closes one,
+so a broken scan cannot hide a vulnerability. A person who closes an issue as "not planned" (or
+labels it `risk-accepted`) is never overridden.
 """
 
 from __future__ import annotations
@@ -44,6 +49,7 @@ LABELS = {
     "severity:medium": ("fbca04", "CVSS 4.0-6.9"),
     "severity:low": ("0e8a16", "CVSS 0.1-3.9"),
     "severity:unknown": ("c5def5", "Severity not published"),
+    "risk-accepted": ("5319e7", "A person accepted this risk; the nightly scan will not reopen it"),
 }
 OK_EXIT_CODES = {0, 1}  # osv-scanner / npm audit / pip-audit: 1 means "vulnerabilities found"
 MAX_NEW_ISSUES = 40
@@ -60,8 +66,21 @@ def norm_name(eco: str, name: str) -> str:
     return name.lower()
 
 
+VKEY_WIDTH = 8
+PRERELEASE_RE = re.compile(
+    r"^[-.+_]?(a|b|c|rc|alpha|beta|pre|preview|dev|canary|next)(?![A-Za-z])[.\d]*", re.I
+)
+
+
 def vkey(version: str | None) -> tuple[int, ...]:
-    return tuple(int(x) for x in re.findall(r"\d+", version or ""))
+    """Sortable key: numeric release parts, then 0 for a pre-release (2.0.0-beta.3 < 2.0.0) or 1."""
+    m = re.match(r"v?(\d+(?:\.\d+)*)(.*)$", (version or "").strip())
+    if not m:
+        return (0,) * (VKEY_WIDTH + 1)
+    nums = [int(x) for x in m.group(1).split(".")][:VKEY_WIDTH]
+    nums += [0] * (VKEY_WIDTH - len(nums))
+    rest = m.group(2)
+    return (*nums, 0 if rest and PRERELEASE_RE.match(rest) else 1)
 
 
 def severity_from_label(label: str | None) -> str:
@@ -106,6 +125,9 @@ def pick_fixed(installed: str, candidates: list[str]) -> str | None:
 
 
 # --------------------------------------------------------------------------- parsers
+RELEASE_RANGE_TYPES = {"ECOSYSTEM", "SEMVER"}
+
+
 def osv_fixed_versions(vuln: dict, eco: str, name: str) -> list[str]:
     """Every `fixed` event the advisory lists for this package (other packages are skipped)."""
     fixes: list[str] = []
@@ -116,6 +138,8 @@ def osv_fixed_versions(vuln: dict, eco: str, name: str) -> list[str]:
         if norm_name(eco, ap.get("name", "")) != norm_name(eco, name):
             continue
         for rng in aff.get("ranges", []):
+            if rng.get("type") not in RELEASE_RANGE_TYPES:  # GIT ranges carry commit hashes
+                continue
             fixes.extend(e["fixed"] for e in rng.get("events", []) if "fixed" in e)
     return fixes
 
@@ -279,8 +303,7 @@ def merge(raw: list[dict]) -> list[dict]:
                 "package": r["package"],
                 "ecosystem": r["ecosystem"],
                 "installed_version": r["installed_version"],
-                "fixed_version": pick_fixed(r["installed_version"], g["fixed"])
-                or (g["fixed"][0] if g["fixed"] else None),
+                "fixed_version": pick_fixed(r["installed_version"], g["fixed"]),
                 "severity": g["severity"],
                 "cvss": g["cvss"],
                 "path": r["path"],
@@ -297,37 +320,78 @@ def merge(raw: list[dict]) -> list[dict]:
     return findings
 
 
-def issue_key(f: dict) -> str:
-    raw = f"{f['ecosystem'].lower()}|{norm_name(f['ecosystem'], f['package'])}|{f['id']}"
+def issue_key(eco: str, package: str, advisory_id: str) -> str:
+    raw = f"{eco.lower()}|{norm_name(eco, package)}|{advisory_id}"
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
 def group_by_issue(findings: list[dict]) -> list[dict]:
-    """One issue per advisory + package, however many lockfiles / versions it appears in."""
-    out: dict[str, dict] = {}
+    """One issue per advisory + package, however many lockfiles / versions it appears in.
+
+    Findings of the same package whose id sets overlap (GHSA in one lockfile, PYSEC + the same CVE
+    in another) are joined into one issue, so a shared alias can never produce two issues.
+    """
+    groups: list[dict] = []
     for f in findings:
-        k = issue_key(f)
-        g = out.setdefault(
-            k,
-            {
-                "key": k,
-                "id": f["id"],
-                "ids": {f["id"], *f["aliases"]},
-                "package": f["package"],
-                "ecosystem": f["ecosystem"],
-                "severity": f["severity"],
-                "items": [],
-            },
-        )
-        g["ids"] |= {f["id"], *f["aliases"]}
-        g["severity"] = worst(g["severity"], f["severity"])
-        g["items"].append(f)
-    return list(out.values())
+        ids = {f["id"], *f["aliases"]}
+        base = (f["ecosystem"].lower(), norm_name(f["ecosystem"], f["package"]))
+        hits = [g for g in groups if g["base"] == base and g["ids"] & ids]
+        if hits:
+            g = hits[0]
+            for other in hits[1:]:  # bridge two groups through this finding
+                g["ids"] |= other["ids"]
+                g["items"] += other["items"]
+                g["severity"] = worst(g["severity"], other["severity"])
+                groups.remove(other)
+            g["ids"] |= ids
+            g["severity"] = worst(g["severity"], f["severity"])
+            g["items"].append(f)
+        else:
+            groups.append(
+                {
+                    "base": base,
+                    "ids": set(ids),
+                    "package": f["package"],
+                    "ecosystem": f["ecosystem"],
+                    "severity": f["severity"],
+                    "items": [f],
+                }
+            )
+    for g in groups:
+        g["id"] = canonical_id(g["ids"])
+        g["key"] = issue_key(g["ecosystem"], g["package"], g["id"])
+    return groups
 
 
 # --------------------------------------------------------------------------- issues
+SAFE_ID_RE = re.compile(r"[^A-Za-z0-9._:/@+-]")
+MAX_BODY = 60000  # GitHub rejects bodies over 65,536 characters
+
+
+def one_line(text: object, limit: int = 200) -> str:
+    """Untrusted text (advisory summaries come from third parties) as a single short line."""
+    t = re.sub(r"[\x00-\x1f\x7f\u2028\u2029]+", " ", str(text))
+    t = re.sub(r"\s+", " ", t).strip()
+    return t if len(t) <= limit else t[: limit - 1] + "…"
+
+
+def code_span(text: object, limit: int = 200) -> str:
+    """Inline code: markdown, HTML and @mentions are inert inside it."""
+    t = one_line(text, limit).replace("`", "'")
+    return f"`{t}`" if t else "`-`"
+
+
+def safe_id(text: str, limit: int = 80) -> str:
+    return SAFE_ID_RE.sub("", text)[:limit] or "unknown"
+
+
+def marker_json(marker: dict) -> str:
+    out = json.dumps(marker, ensure_ascii=False, sort_keys=True)
+    return out.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+
+
 def render_issue(g: dict, first_seen: str) -> tuple[str, str]:
-    title = f"[security] {g['id']}: {g['package']}"
+    title = f"[security] {safe_id(g['id'])}: {safe_id(g['package'], 100)}"
     marker = {
         "key": g["key"],
         "ids": sorted(g["ids"]),
@@ -335,35 +399,47 @@ def render_issue(g: dict, first_seen: str) -> tuple[str, str]:
         "ecosystem": g["ecosystem"],
         "first_seen": first_seen,
     }
-    rows = []
-    for f in sorted(g["items"], key=lambda x: (x["path"], x["installed_version"])):
-        fixed = f["fixed_version"] or "لا يوجد إصلاح منشور"
-        scope = f" ({f['dependency_scope']})" if f["dependency_scope"] else ""
-        rows.append(f"| `{f['path']}`{scope} | `{f['installed_version']}` | `{fixed}` |")
     summary = next((f["summary"] for f in g["items"] if f["summary"]), "")
     cvss = next((f["cvss"] for f in g["items"] if f["cvss"] is not None), None)
-    body = "\n".join(
-        [
-            f"<!-- security-scan:v1 {json.dumps(marker, ensure_ascii=False, sort_keys=True)} -->",
-            f"## {g['id']} في `{g['package']}`",
-            "",
-            f"- **الخطورة:** {g['severity']}" + (f" (CVSS {cvss})" if cvss is not None else ""),
-            f"- **النظام البيئي:** {g['ecosystem']}",
-            f"- **المعرّفات:** {', '.join(sorted(g['ids']))}",
-            f"- **أول رصد:** {first_seen}",
-            f"- **التفاصيل:** https://osv.dev/{g['id']}",
-            *([f"- **الملخص:** {summary}"] if summary else []),
-            "",
-            "| الملف | المثبّت | الإصلاح |",
-            "|---|---|---|",
-            *rows,
-            "",
-            "أنشأ هذا البلاغ فحص `security-scan` الليلي. يُحدَّث تلقائياً إذا تغيّر الرصد، "
-            "ويُغلق تلقائياً "
-            "عند اختفاء الثغرة من الفحص. لا تعدّل السطر الأول (العلامة) لأن الربط يعتمد عليه.",
-        ]
-    )
-    return title, body
+    head = [
+        f"<!-- security-scan:v1 {marker_json(marker)} -->",
+        f"## {code_span(g['id'], 80)} في {code_span(g['package'], 100)}",
+        "",
+        f"- **الخطورة:** {g['severity']}" + (f" (CVSS {cvss})" if cvss is not None else ""),
+        f"- **النظام البيئي:** {code_span(g['ecosystem'], 40)}",
+        "- **المعرّفات:** " + ", ".join(code_span(i, 80) for i in sorted(g["ids"])[:20]),
+        f"- **أول رصد:** {first_seen}",
+        f"- **التفاصيل:** https://osv.dev/{safe_id(g['id'])}",
+        *([f"- **الملخص (نص خارجي):** {code_span(summary, 200)}"] if summary else []),
+        "",
+        "| الملف | المثبّت | الإصلاح |",
+        "|---|---|---|",
+    ]
+    foot = [
+        "",
+        "أنشأ هذا البلاغ فحص `security-scan` الليلي. يُحدّث تلقائياً إذا تغيّر الرصد، "
+        "ويُغلق تلقائياً عند اختفاء الثغرة من الفحص. "
+        "لا تعدّل السطر الأول (العلامة) لأن الربط يعتمد عليه.",
+        "قبول الخطر: أغلق البلاغ بسبب «غير مخطط» (not planned) "
+        "أو ضع الوسم `risk-accepted`، فلا يُعاد فتحه.",
+    ]
+    rows = []
+    for f in sorted(g["items"], key=lambda x: (x["path"], x["installed_version"])):
+        fixed = code_span(f["fixed_version"]) if f["fixed_version"] else "لا يوجد إصلاح منشور"
+        scope = f" ({f['dependency_scope']})" if f["dependency_scope"] else ""
+        rows.append(
+            f"| {code_span(f['path'])}{scope} | {code_span(f['installed_version'], 60)} | {fixed} |"
+        )
+    used = sum(len(x) + 1 for x in head + foot)
+    kept: list[str] = []
+    for row in rows:
+        if used + len(row) + 80 > MAX_BODY:
+            break
+        kept.append(row)
+        used += len(row) + 1
+    if len(kept) < len(rows):
+        kept.append(f"| +{len(rows) - len(kept)} أخرى (التفاصيل كاملة في security-scan.json) | | |")
+    return title, "\n".join([*head, *kept, *foot])
 
 
 def _norm_nl(text: str | None) -> str:
@@ -375,31 +451,58 @@ def parse_marker(body: str | None) -> dict | None:
     if not m:
         return None
     try:
-        return json.loads(m.group(1))
+        data = json.loads(m.group(1))
     except json.JSONDecodeError:
         return None
+    return data if isinstance(data, dict) and "key" in data else None
 
 
-def match_issue(g: dict, existing: list[dict]) -> dict | None:
-    for ex in existing:
-        mk = ex["marker"]
-        if mk["key"] == g["key"] or (
-            mk.get("ecosystem", "").lower() == g["ecosystem"].lower()
-            and norm_name(g["ecosystem"], mk.get("package", ""))
-            == norm_name(g["ecosystem"], g["package"])
-            and set(mk.get("ids", [])) & g["ids"]
-        ):
-            return ex
-    return None
+def _same_target(g: dict, mk: dict) -> bool:
+    return mk.get("ecosystem", "").lower() == g["ecosystem"].lower() and norm_name(
+        g["ecosystem"], mk.get("package", "")
+    ) == norm_name(g["ecosystem"], g["package"])
+
+
+def match_issues(groups: list[dict], existing: list[dict]) -> dict[str, dict]:
+    """Two passes, oldest issue first: an exact key wins everywhere before any alias fallback,
+    and an issue is never claimed twice (so an old or forged marker cannot take over another's)."""
+    existing = sorted(existing, key=lambda e: e["number"])
+    claimed: set[int] = set()
+    matched: dict[str, dict] = {}
+    for g in groups:
+        for ex in existing:
+            if ex["number"] not in claimed and ex["marker"]["key"] == g["key"]:
+                matched[g["key"]] = ex
+                claimed.add(ex["number"])
+                break
+    for g in groups:
+        if g["key"] in matched:
+            continue
+        for ex in existing:
+            mk = ex["marker"]
+            if (
+                ex["number"] not in claimed
+                and _same_target(g, mk)
+                and set(mk.get("ids", [])) & g["ids"]
+            ):
+                matched[g["key"]] = ex
+                claimed.add(ex["number"])
+                break
+    return matched
+
+
+def is_risk_accepted(ex: dict) -> bool:
+    return ex["state"] == "CLOSED" and (
+        ex.get("state_reason") == "NOT_PLANNED" or "risk-accepted" in ex["labels"]
+    )
 
 
 def plan(groups: list[dict], existing: list[dict], *, complete: bool, scan_time: str) -> list[dict]:
     """Pure planning step (tested): returns create / update / reopen / close actions."""
-    existing = sorted(existing, key=lambda e: e["number"])  # the oldest wins if a race made two
+    matched = match_issues(groups, existing)
     actions: list[dict] = []
-    seen: set[int] = set()
     for g in groups:
-        ex = match_issue(g, existing)
+        ex = matched.get(g["key"])
         first_seen = (ex["marker"].get("first_seen") if ex else None) or scan_time
         title, body = render_issue(g, first_seen)
         want = {"security", f"severity:{g['severity']}"}
@@ -415,41 +518,36 @@ def plan(groups: list[dict], existing: list[dict], *, complete: bool, scan_time:
                 }
             )
             continue
-        seen.add(ex["number"])
+        if is_risk_accepted(ex):
+            continue  # a person decided; the scan never overrides that
         labels = set(ex["labels"])
-        drop = sorted(name for name in labels if name.startswith("severity:") and name not in want)
+        drop = sorted(n for n in labels if n.startswith("severity:") and n not in want)
         add = sorted(want - labels)
         if ex["state"] == "CLOSED":
-            actions.append(
-                {
-                    "op": "reopen",
-                    "number": ex["number"],
-                    "title": title,
-                    "body": body,
-                    "add": add,
-                    "remove": drop,
-                    "group": g,
-                    "first_seen": first_seen,
-                }
-            )
+            op = "reopen"
         elif title != ex["title"] or body.strip() != _norm_nl(ex["body"]) or add or drop:
-            actions.append(
-                {
-                    "op": "update",
-                    "number": ex["number"],
-                    "title": title,
-                    "body": body,
-                    "add": add,
-                    "remove": drop,
-                    "group": g,
-                    "first_seen": first_seen,
-                }
-            )
-        g["first_seen"] = first_seen
+            op = "update"
+        else:
+            continue
+        actions.append(
+            {
+                "op": op,
+                "number": ex["number"],
+                "title": title,
+                "body": body,
+                "add": add,
+                "remove": drop,
+                "group": g,
+                "first_seen": first_seen,
+            }
+        )
     if complete:
-        for ex in existing:
-            if ex["state"] == "OPEN" and ex["number"] not in seen:
-                actions.append({"op": "close", "number": ex["number"]})  # noqa: PERF401
+        live = {ex["number"] for ex in matched.values()}
+        actions.extend(
+            {"op": "close", "number": ex["number"]}
+            for ex in sorted(existing, key=lambda e: e["number"])
+            if ex["state"] == "OPEN" and ex["number"] not in live
+        )
     return actions
 
 
@@ -466,7 +564,12 @@ def gh(*args: str, input_text: str | None = None) -> str:
     return res.stdout
 
 
+BOT_AUTHORS = {"app/github-actions", "github-actions", "github-actions[bot]"}
+LIST_LIMIT = 1000
+
+
 def load_existing(repo: str) -> list[dict]:
+    """Issues this scan owns: label `security`, authored by the Actions bot, valid marker."""
     raw = gh(
         "issue",
         "list",
@@ -477,18 +580,22 @@ def load_existing(repo: str) -> list[dict]:
         "--state",
         "all",
         "--limit",
-        "1000",
+        str(LIST_LIMIT),
         "--json",
-        "number,state,title,body,labels,createdAt",
+        "number,state,stateReason,title,body,labels,author",
     )
+    items = json.loads(raw)
+    if len(items) >= LIST_LIMIT:
+        raise RuntimeError("issue listing hit its limit; refusing to sync a partial view")
     out = []
-    for i in json.loads(raw):
+    for i in items:
         mk = parse_marker(i.get("body"))
-        if mk and "key" in mk:
+        if mk and (i.get("author") or {}).get("login") in BOT_AUTHORS:
             out.append(
                 {
                     "number": i["number"],
                     "state": i["state"],
+                    "state_reason": i.get("stateReason") or "",
                     "title": i["title"],
                     "body": i["body"],
                     "labels": [lab["name"] for lab in i["labels"]],
@@ -508,51 +615,126 @@ def ensure_labels(repo: str) -> None:
             gh("label", "create", name, "-R", repo, "--color", color, "--description", desc)
 
 
-def apply(repo: str, actions: list[dict]) -> dict[str, int]:
-    counts = {"create": 0, "update": 0, "reopen": 0, "close": 0, "deferred": 0}
-    for a in actions:
-        op = a["op"]
-        if op == "create":
-            if counts["create"] >= MAX_NEW_ISSUES:
-                counts["deferred"] += 1
-                continue
-            args = ["issue", "create", "-R", repo, "--title", a["title"], "--body-file", "-"]
-            for name in a["labels"]:
-                args += ["--label", name]
-            gh(*args, input_text=a["body"])
-            time.sleep(1)  # stay well under GitHub's content-creation rate limits
-        elif op in ("update", "reopen"):
-            n = str(a["number"])
-            args = ["issue", "edit", n, "-R", repo, "--title", a["title"], "--body-file", "-"]
-            for name in a["add"]:
-                args += ["--add-label", name]
-            for name in a["remove"]:
-                args += ["--remove-label", name]
-            gh(*args, input_text=a["body"])
-            if op == "reopen":
-                gh(
-                    "issue",
-                    "reopen",
-                    n,
-                    "-R",
-                    repo,
-                    "--comment",
-                    "الثغرة ظهرت من جديد في الفحص الليلي، أُعيد فتح البلاغ.",
-                )
-        elif op == "close":
+def apply_one(repo: str, a: dict) -> None:
+    op = a["op"]
+    if op == "create":
+        args = ["issue", "create", "-R", repo, "--title", a["title"], "--body-file", "-"]
+        for name in a["labels"]:
+            args += ["--label", name]
+        gh(*args, input_text=a["body"])
+    elif op in ("update", "reopen"):
+        n = str(a["number"])
+        args = ["issue", "edit", n, "-R", repo, "--title", a["title"], "--body-file", "-"]
+        for name in a["add"]:
+            args += ["--add-label", name]
+        for name in a["remove"]:
+            args += ["--remove-label", name]
+        gh(*args, input_text=a["body"])
+        if op == "reopen":
+            time.sleep(COMMENT_DELAY)
             gh(
                 "issue",
-                "close",
-                str(a["number"]),
+                "reopen",
+                n,
                 "-R",
                 repo,
-                "--reason",
-                "completed",
                 "--comment",
-                "اختفت الثغرة من الفحص الليلي (حُدّثت الاعتمادية أو أُزيلت)، أُغلق البلاغ تلقائياً.",
+                "الثغرة ظهرت من جديد في الفحص الليلي، أُعيد فتح البلاغ.",
             )
+    elif op == "close":
+        gh(
+            "issue",
+            "close",
+            str(a["number"]),
+            "-R",
+            repo,
+            "--reason",
+            "completed",
+            "--comment",
+            "اختفت الثغرة من الفحص الليلي (حُدّثت الاعتمادية أو أُزيلت)، أُغلق البلاغ تلقائياً.",
+        )
+
+
+ACTION_DELAY = 1.0
+COMMENT_DELAY = 3.0  # comment-producing operations are the ones GitHub rate-limits hardest
+
+
+def apply(repo: str, actions: list[dict]) -> tuple[dict[str, int], list[str]]:
+    counts = {"create": 0, "update": 0, "reopen": 0, "close": 0, "deferred": 0}
+    errors: list[str] = []
+    for a in actions:
+        op = a["op"]
+        if op == "create" and counts["create"] >= MAX_NEW_ISSUES:
+            counts["deferred"] += 1
+            continue
+        try:
+            apply_one(repo, a)
+        except Exception as exc:  # noqa: BLE001 - one failed issue must not stop the others
+            errors.append(f"{op} {a.get('number', a.get('title', ''))}: {exc}"[:300])
+            continue
         counts[op] += 1
-    return counts
+        time.sleep(COMMENT_DELAY if op in ("reopen", "close") else ACTION_DELAY)
+    return counts, errors
+
+
+# --------------------------------------------------------------------------- coverage
+LOCKFILES = {
+    "package-lock.json": "npm",
+    "npm-shrinkwrap.json": "npm",
+    "pnpm-lock.yaml": "npm",
+    "yarn.lock": "npm",
+    "uv.lock": "PyPI",
+    "poetry.lock": "PyPI",
+    "Pipfile.lock": "PyPI",
+    "Cargo.lock": "crates.io",
+    "go.mod": "Go",
+    "Gemfile.lock": "RubyGems",
+    "composer.lock": "Packagist",
+}
+SKIP_DIRS = {
+    ".git",
+    "node_modules",
+    ".venv",
+    "venv",
+    ".next",
+    "dist",
+    "build",
+    "__pycache__",
+    ".tox",
+}
+
+
+def discover_lockfiles(root: Path) -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    for dirpath, dirs, files in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+        for name in sorted(files):
+            if name in LOCKFILES:
+                rel = (Path(dirpath) / name).relative_to(root).as_posix()
+                found.append((rel, LOCKFILES[name]))
+    return sorted(found)
+
+
+def _join(directory: str, name: str) -> str:
+    return name if directory in (".", "") else f"{directory.rstrip('/')}/{name}"
+
+
+def build_coverage(root: Path, tools: list[dict]) -> list[dict]:
+    """Which tool actually examined each lockfile found in the tree (a lockfile with an empty
+    `tools` list was NOT scanned: consumers must not read it as clean)."""
+    ok = [t for t in tools if t["status"] == "ok"]
+    out = []
+    for rel, eco in discover_lockfiles(root):
+        used = []
+        if any(t["name"] == "osv-scanner" for t in ok):
+            used.append("osv-scanner")
+        for t in ok:
+            if t["name"] == "npm-audit" and rel == _join(t["target"], "package-lock.json"):
+                used.append("npm-audit")
+            if t["name"] == "pip-audit" and rel == t["target"]:
+                used.append("pip-audit")
+        out.append({"path": rel, "ecosystem": eco, "tools": used})
+    return out
 
 
 # --------------------------------------------------------------------------- main
@@ -563,6 +745,7 @@ def build_report(
     by = dict.fromkeys(SEVERITIES, 0)
     for f in findings:
         by[f["severity"]] += 1
+        f["first_seen"] = scan_time
     complete = all(t["status"] == "ok" for t in tools)
     return {
         "schema_version": SCHEMA_VERSION,
@@ -572,7 +755,9 @@ def build_report(
         "ref": args.ref,
         "run_url": args.run_url,
         "status": "complete" if complete else "partial",
+        "first_seen_reliable": False,
         "tools": tools,
+        "coverage": build_coverage(Path(args.root), tools),
         "summary": {"total": len(findings), "by_severity": by},
         "findings": findings,
     }
@@ -640,73 +825,92 @@ def step_summary(report: dict, counts: dict | None) -> str:
         lines.append(f"Issues: {counts}")
     lines.extend(
         f"- {t['name']} `{t['target']}`: {t['status']}"
-        + (f" ({t['detail']})" if t["detail"] else "")
+        + (f" ({one_line(t['detail'], 120)})" if t["detail"] else "")
         for t in report["tools"]
     )
+    unscanned = [c["path"] for c in report.get("coverage", []) if not c["tools"]]
+    if unscanned:
+        lines.append(f"- NOT scanned: {', '.join(unscanned)}")
     return "\n".join(lines) + "\n"
+
+
+def write_summary(text: str) -> None:
+    print(text)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+            fh.write(text)
+
+
+def cmd_scan(args: argparse.Namespace) -> int:
+    """Raw tool output -> report. Touches no network and holds no token."""
+    raw, tools = collect(args)
+    report = build_report(args, raw, tools, now_iso())
+    Path(args.out).write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", "utf-8")
+    write_summary(step_summary(report, None))
+    return 0
+
+
+def cmd_issues(args: argparse.Namespace) -> int:
+    """Report -> final security-scan.json and (on the default branch only) the issue sync."""
+    report = json.loads(Path(args.report).read_text("utf-8"))
+    scan_time = report["generated_at"]
+    complete = report["status"] == "complete"
+    problems: list[str] = []
+    counts = None
+    if args.sync:
+        groups = group_by_issue(report["findings"])
+        try:
+            existing = load_existing(args.repo)
+            matched = match_issues(groups, existing)
+            for g in groups:
+                ex = matched.get(g["key"])
+                if ex and ex["marker"].get("first_seen"):
+                    for f in g["items"]:
+                        f["first_seen"] = ex["marker"]["first_seen"]
+            report["first_seen_reliable"] = True
+            ensure_labels(args.repo)
+            counts, errors = apply(
+                args.repo, plan(groups, existing, complete=complete, scan_time=scan_time)
+            )
+            problems += errors
+        except Exception as exc:  # noqa: BLE001
+            report["first_seen_reliable"] = False
+            problems.append(str(exc)[:300])
+    Path(args.out).write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", "utf-8")
+    write_summary(step_summary(report, counts))
+    for p in problems:
+        print(f"ERROR: {p}", file=sys.stderr)
+    if not complete:
+        print("ERROR: scan is partial (a tool failed); issues were not closed", file=sys.stderr)
+    return 0 if complete and not problems else 1
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    ap.add_argument("--repo", required=True, help="owner/name")
-    ap.add_argument("--commit", default="")
-    ap.add_argument("--ref", default="")
-    ap.add_argument("--run-url", default="")
-    ap.add_argument("--root", default=".")
-    ap.add_argument("--osv")
-    ap.add_argument("--npm-audit", action="append")
-    ap.add_argument("--pip-audit", action="append")
-    ap.add_argument("--exit", action="append")
-    ap.add_argument("--tool-version", action="append")
-    ap.add_argument("--out", default="security-scan.json")
-    ap.add_argument("--no-issues", action="store_true")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sc = sub.add_parser("scan", help="normalise raw tool output into a report (no token)")
+    sc.add_argument("--repo", required=True, help="owner/name")
+    sc.add_argument("--commit", default="")
+    sc.add_argument("--ref", default="")
+    sc.add_argument("--run-url", default="")
+    sc.add_argument("--root", default=".")
+    sc.add_argument("--osv")
+    sc.add_argument("--npm-audit", action="append")
+    sc.add_argument("--pip-audit", action="append")
+    sc.add_argument("--exit", action="append")
+    sc.add_argument("--tool-version", action="append")
+    sc.add_argument("--out", default="security-scan.raw.json")
+    sc.set_defaults(func=cmd_scan)
+    iss = sub.add_parser("issues", help="sync GitHub issues from a report (needs issues: write)")
+    iss.add_argument("--repo", required=True)
+    iss.add_argument("--report", required=True)
+    iss.add_argument("--out", default="security-scan.json")
+    iss.add_argument("--sync", action="store_true", help="touch issues (default branch only)")
+    iss.set_defaults(func=cmd_issues)
     args = ap.parse_args(argv)
-
-    scan_time = now_iso()
-    raw, tools = collect(args)
-    report = build_report(args, raw, tools, scan_time)
-    complete = report["status"] == "complete"
-
-    counts = None
-    problem = None
-    existing: list[dict] = []
-    groups = group_by_issue(report["findings"])
-    if not args.no_issues:
-        try:
-            existing = load_existing(args.repo)
-        except Exception as exc:  # noqa: BLE001
-            problem = f"could not list issues: {exc}"
-    # first_seen comes from the issue marker so it survives across runs
-    if existing:
-        for g in groups:
-            ex = match_issue(g, existing)
-            if ex and ex["marker"].get("first_seen"):
-                for f in g["items"]:
-                    f["first_seen"] = ex["marker"]["first_seen"]
-    for f in report["findings"]:
-        f["first_seen"] = f["first_seen"] or scan_time
-    Path(args.out).write_text(
-        json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-    )
-
-    if not args.no_issues and problem is None:
-        try:
-            ensure_labels(args.repo)
-            counts = apply(
-                args.repo, plan(groups, existing, complete=complete, scan_time=scan_time)
-            )
-        except Exception as exc:  # noqa: BLE001
-            problem = str(exc)
-    summary = step_summary(report, counts)
-    print(summary)
-    if os.environ.get("GITHUB_STEP_SUMMARY"):
-        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
-            fh.write(summary)
-    if problem:
-        print(f"ERROR: {problem}", file=sys.stderr)
-    return 0 if complete and problem is None else 1
+    return args.func(args)
 
 
 if __name__ == "__main__":
