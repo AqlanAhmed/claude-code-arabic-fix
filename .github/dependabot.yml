@@ -1,0 +1,44 @@
+# The repository has no other dependency bot, so Dependabot covers both ecosystems that exist here:
+# the dev-harness npm dependencies (tests only; nothing from node_modules ships in the .vsix) and the actions.
+# Updates stay MANUAL: there is no pull_request CI in this repository (the tests run on release only, in
+# publish.yml), so an auto-merge gate would have no green check to wait for.
+#
+# Security updates (advisory-driven PRs) are switched on in the repository settings and ignore the cooldown by design.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Asia/Riyadh
+    cooldown:
+      default-days: 14 # no release younger than 14 days (Ahmed's dependency rule)
+    open-pull-requests-limit: 5
+    labels:
+      - dependencies
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      npm-patch:
+        update-types: ["patch"]
+      npm-minor:
+        update-types: ["minor"]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Asia/Riyadh
+    cooldown:
+      default-days: 14
+    open-pull-requests-limit: 3
+    labels:
+      - dependencies
+    commit-message:
+      prefix: "chore(ci)"
+    groups:
+      actions:
+        update-types: ["minor", "patch"]
