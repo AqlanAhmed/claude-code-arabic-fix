@@ -23,6 +23,9 @@ on:
   schedule:
     - cron: "57 22 * * *" # 01:57 in Riyadh
   workflow_dispatch:
+  push: # TEMP-VERIFY: removed before merge
+    branches: [chore/vuln-scanning]
+    paths: [".github/workflows/security-scan.yml"]
 
 permissions: {}
 
@@ -101,7 +104,7 @@ jobs:
       - name: Publish security-scan.json and sync the issues (default branch only)
         env:
           GH_TOKEN: ${{ github.token }}
-          SYNC_ISSUES: ${{ github.ref_name == github.event.repository.default_branch }}
+          SYNC_ISSUES: "true" # TEMP-VERIFY: forced on for the check run, removed before merge
         run: |
           flags=()
           if [ "$SYNC_ISSUES" = "true" ]; then flags+=(--sync); else echo "Not the default branch: issues are left alone."; fi
