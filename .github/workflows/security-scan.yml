@@ -1,0 +1,86 @@
+# Nightly dependency-vulnerability scan (OSV-Scanner over every lockfile, plus npm audit).
+# A separate scheduled job: it never runs on push or pull_request, so it cannot fail the normal CI gates.
+#
+# Results
+#   - Artifact `security-scan` = security-scan.json (schema_version 1, kept 90 days). Canonical schema:
+#     araa-panel docs/security-scan-schema.md. Top level: schema_version, generated_at, repo, commit, ref,
+#     run_url, status (complete|partial), tools[], summary{total,by_severity}, findings[]. Each finding:
+#     id (GHSA/CVE), aliases[], package, ecosystem, installed_version, fixed_version|null, severity
+#     (critical|high|medium|low|unknown), cvss|null, path (lockfile), dependency_scope (prod|dev|null),
+#     summary, url, sources[], first_seen.
+#   - One GitHub issue per advisory + package (labels `security` and `severity:<level>`), updated when the
+#     finding changes and closed when it disappears. Only GITHUB_TOKEN is used; no new secrets.
+# Every action and tool is pinned (actions by full SHA; OSV-Scanner by version and SHA-256 of the binary).
+# Dependabot bumps the action SHAs (.github/dependabot.yml, 14-day cooldown); OSV_SCANNER_* are bumped by hand together
+# (release must be at least 14 days old).
+# This repository is PUBLIC: the issues this job opens are public too (dependency advisories are public data).
+name: security-scan
+
+on:
+  schedule:
+    - cron: "57 22 * * *" # 01:57 in Riyadh
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-scan
+  cancel-in-progress: false
+
+env:
+  OSV_SCANNER_VERSION: "2.7.1"
+  # linux_amd64 line of osv-scanner_SHA256SUMS in the release
+  OSV_SCANNER_SHA256: "fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8"
+
+jobs:
+  scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Self-test of the scan script
+        run: python3 -m unittest discover -s .github/scripts -p "test_*.py"
+      - name: Install OSV-Scanner (pinned, checksum verified)
+        run: |
+          curl -fsSL --proto '=https' --tlsv1.2 -o "$RUNNER_TEMP/osv-scanner" \
+            "https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
+          echo "${OSV_SCANNER_SHA256}  $RUNNER_TEMP/osv-scanner" | sha256sum --check --strict -
+          chmod +x "$RUNNER_TEMP/osv-scanner"
+          mkdir -p "$RUNNER_TEMP/scan"
+      - name: OSV-Scanner over every lockfile
+        run: |
+          rc=0
+          "$RUNNER_TEMP/osv-scanner" scan source -r --format json --output-file "$RUNNER_TEMP/scan/osv.json" . || rc=$?
+          echo "OSV_EXIT=$rc" >> "$GITHUB_ENV"
+      - name: npm audit
+        run: |
+          rc=0
+          npm audit --package-lock-only --json > "$RUNNER_TEMP/scan/npm.json" || rc=$?
+          echo "NPM_AUDIT_EXIT=$rc" >> "$GITHUB_ENV"
+          echo "NPM_VERSION=$(npm --version)" >> "$GITHUB_ENV"
+      - name: Build security-scan.json and sync the issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 .github/scripts/security_scan.py \
+            --repo "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA" --ref "$GITHUB_REF" \
+            --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --osv "$RUNNER_TEMP/scan/osv.json" \
+            --npm-audit ".=$RUNNER_TEMP/scan/npm.json" \
+            --exit "osv-scanner=$OSV_EXIT" --exit "npm-audit=$NPM_AUDIT_EXIT" \
+            --tool-version "osv-scanner=$OSV_SCANNER_VERSION" --tool-version "npm=$NPM_VERSION" \
+            --out security-scan.json
+      - name: Upload security-scan.json
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: security-scan
+          path: security-scan.json
+          retention-days: 90
+          if-no-files-found: error
