@@ -20,6 +20,9 @@ on:
   schedule:
     - cron: "57 22 * * *" # 01:57 in Riyadh
   workflow_dispatch:
+  push: # TEMP-VERIFY: removed before merge
+    branches: [chore/vuln-scanning]
+    paths: [".github/workflows/security-scan.yml"]
 
 permissions:
   contents: read
